@@ -1,13 +1,15 @@
 ﻿using MassTransit;
 using Marten;
-using Order.API;
 using ECommerce.Shared;
 using Microsoft.AspNetCore.Mvc;
+using Order.API.StateMachines; // 👈 დავამატეთ რეფერენსი
+using Order.API.Dtos;          // 👈 დავამატეთ რეფერენსი
 
 Environment.SetEnvironmentVariable("ASPNETCORE_URLS", "http://localhost:5001");
 
 var builder = WebApplication.CreateBuilder(args);
 
+// პაროლები appsettings-დან
 var dbConnectionString = builder.Configuration.GetConnectionString("OrderDatabase")
     ?? throw new InvalidOperationException("Postgres პაროლები ვერ მოიძებნა!");
 
@@ -23,7 +25,7 @@ builder.Services.AddMarten(options =>
 builder.Services.AddMassTransit(x =>
 {
     x.AddSagaStateMachine<OrderStateMachine, OrderSagaState>()
-        .MartenRepository(dbConnectionString);
+        .MartenRepository();
 
     x.UsingRabbitMq((context, cfg) =>
     {
@@ -60,5 +62,3 @@ app.MapPost("/api/orders", async (IDocumentSession session, IPublishEndpoint pub
 });
 
 app.Run();
-
-public record CreateOrderDto(string ProductId, int Quantity, decimal Price);
