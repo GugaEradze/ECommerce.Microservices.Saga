@@ -8,23 +8,29 @@ Environment.SetEnvironmentVariable("ASPNETCORE_URLS", "http://localhost:5001");
 
 var builder = WebApplication.CreateBuilder(args);
 
+var dbConnectionString = builder.Configuration.GetConnectionString("OrderDatabase")
+    ?? throw new InvalidOperationException("Postgres პაროლები ვერ მოიძებნა!");
+
+var rabbitHost = builder.Configuration["RabbitMq:Host"] ?? "localhost";
+var rabbitUser = builder.Configuration["RabbitMq:Username"] ?? "guest";
+var rabbitPass = builder.Configuration["RabbitMq:Password"] ?? "guest";
+
 builder.Services.AddMarten(options =>
 {
-    options.Connection("Host=localhost;Port=5432;Database=ECommerceDB;Username=postgres;Password=postgres_password");
-    options.AutoCreateSchemaObjects = Weasel.Core.AutoCreate.All;
+    options.Connection(dbConnectionString);
 });
 
 builder.Services.AddMassTransit(x =>
 {
     x.AddSagaStateMachine<OrderStateMachine, OrderSagaState>()
-        .InMemoryRepository(); 
+        .MartenRepository(dbConnectionString);
 
     x.UsingRabbitMq((context, cfg) =>
     {
-        cfg.Host("localhost", "/", h =>
+        cfg.Host(rabbitHost, "/", h =>
         {
-            h.Username("guest");
-            h.Password("guest");
+            h.Username(rabbitUser);
+            h.Password(rabbitPass);
         });
 
         cfg.ConfigureEndpoints(context);

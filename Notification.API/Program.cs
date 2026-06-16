@@ -1,9 +1,11 @@
 ﻿using MassTransit;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
-using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Bson.Serialization.Attributes;
+using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Driver;
+using System.Text.Json;
+using Notification.API.Consumers;
 
 Environment.SetEnvironmentVariable("ASPNETCORE_URLS", "http://localhost:5004");
 
@@ -13,35 +15,57 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
-    options.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
+    options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+});
+
+// ✅ Security გამოსწორება: პაროლები მოდის appsettings-დან
+var mongoConnStr = builder.Configuration.GetConnectionString("MongoDb")
+    ?? throw new InvalidOperationException("MongoDB კონექშენ სტრინგი არ მოიძებნა!");
+
+var rabbitHost = builder.Configuration["RabbitMq:Host"] ?? "localhost";
+var rabbitUser = builder.Configuration["RabbitMq:Username"] ?? "guest";
+var rabbitPass = builder.Configuration["RabbitMq:Password"] ?? "guest";
+
+// ✅ DIP გამოსწორება: MongoClient იქმნება მხოლოდ ერთხელ (Singleton) და ნაწილდება
+builder.Services.AddSingleton<IMongoClient>(new MongoClient(mongoConnStr));
+builder.Services.AddScoped(sp =>
+{
+    var client = sp.GetRequiredService<IMongoClient>();
+    return client.GetDatabase("NotificationDB");
 });
 
 builder.Services.AddMassTransit(x =>
 {
-    x.AddConsumer<Notification.API.NotificationConsumer>();
+    // ✅ SRP გამოსწორება: 1 კლასის ნაცვლად ვარეგისტრირებთ 4 დამოუკიდებელ Consumer-ს
+    x.AddConsumer<OrderCreatedConsumer>();
+    x.AddConsumer<InventoryReservedConsumer>();
+    x.AddConsumer<PaymentSuccessConsumer>();
+    x.AddConsumer<PaymentFailedConsumer>();
 
     x.UsingRabbitMq((context, cfg) =>
     {
-        cfg.Host("localhost", "/", h =>
+        cfg.Host(rabbitHost, "/", h =>
         {
-            h.Username("guest");
-            h.Password("guest");
+            h.Username(rabbitUser);
+            h.Password(rabbitPass);
         });
 
         cfg.ReceiveEndpoint("notification-logs-queue", e =>
         {
-            e.ConfigureConsumer<Notification.API.NotificationConsumer>(context);
+            e.ConfigureConsumer<OrderCreatedConsumer>(context);
+            e.ConfigureConsumer<InventoryReservedConsumer>(context);
+            e.ConfigureConsumer<PaymentSuccessConsumer>(context);
+            e.ConfigureConsumer<PaymentFailedConsumer>(context);
         });
     });
 });
 
 var app = builder.Build();
 
-app.MapGet("/api/notifications/{orderId}", async (string orderId) =>
+// ✅ DIP გამოსწორება: IMongoDatabase პირდაპირ შემოდის პარამეტრად (აღარ იქმნება ყოველ მოთხოვნაზე)
+app.MapGet("/api/notifications/{orderId}", async (string orderId, IMongoDatabase database) =>
 {
-    var client = new MongoClient("mongodb://mongo_user:mongo_password@localhost:27017");
-    var database = client.GetDatabase("NotificationDB");
-    var collection = database.GetCollection<Notification.API.NotificationLog>("Logs");
+    var collection = database.GetCollection<NotificationLog>("Logs");
 
     if (Guid.TryParse(orderId, out Guid guid))
     {
@@ -54,7 +78,7 @@ app.MapGet("/api/notifications/{orderId}", async (string orderId) =>
 
 app.Run();
 
-namespace Notification.API
+namespace Notification.API.Consumers
 {
     public class NotificationLog
     {
@@ -73,42 +97,17 @@ namespace Notification.API
         public DateTime Timestamp { get; set; }
     }
 
-    public class NotificationConsumer :
-        IConsumer<ECommerce.Shared.OrderCreatedEvent>,
-        IConsumer<ECommerce.Shared.InventoryReservedEvent>,
-        IConsumer<ECommerce.Shared.PaymentSuccessEvent>,
-        IConsumer<ECommerce.Shared.PaymentFailedEvent>
+    // საბაზისო კლასი, რომ კოდი არ გავაორმაგოთ (DRY პრინციპი)
+    public abstract class BaseNotificationConsumer
     {
-        private readonly IMongoCollection<NotificationLog> _collection;
+        protected readonly IMongoCollection<NotificationLog> _collection;
 
-        public NotificationConsumer()
+        protected BaseNotificationConsumer(IMongoDatabase database)
         {
-            var client = new MongoClient("mongodb://mongo_user:mongo_password@localhost:27017");
-            var database = client.GetDatabase("NotificationDB");
             _collection = database.GetCollection<NotificationLog>("Logs");
         }
 
-        public async Task Consume(ConsumeContext<ECommerce.Shared.OrderCreatedEvent> context)
-        {
-            await SaveLog(context.Message.OrderId, $"შეკვეთა დარეგისტრირდა სისტემაში. პროდუქტი: {context.Message.ProductId}, რაოდენობა: {context.Message.Quantity}");
-        }
-
-        public async Task Consume(ConsumeContext<ECommerce.Shared.InventoryReservedEvent> context)
-        {
-            await SaveLog(context.Message.OrderId, "საწყობში პროდუქტი წარმატებით დარეზერვდა.");
-        }
-
-        public async Task Consume(ConsumeContext<ECommerce.Shared.PaymentSuccessEvent> context)
-        {
-            await SaveLog(context.Message.OrderId, "გადახდა წარმატებით შესრულდა. შეკვეთა დასრულებულია!");
-        }
-
-        public async Task Consume(ConsumeContext<ECommerce.Shared.PaymentFailedEvent> context)
-        {
-            await SaveLog(context.Message.OrderId, $"გადახდა ჩავარდა! მიზეზი: {context.Message.Reason}");
-        }
-
-        private async Task SaveLog(Guid orderId, string message)
+        protected async Task SaveLog(Guid orderId, string message)
         {
             var log = new NotificationLog
             {
@@ -118,5 +117,37 @@ namespace Notification.API
             };
             await _collection.InsertOneAsync(log);
         }
+    }
+
+    // 1. მხოლოდ შეკვეთის შექმნაზე პასუხისმგებელი კლასი
+    public class OrderCreatedConsumer : BaseNotificationConsumer, IConsumer<ECommerce.Shared.OrderCreatedEvent>
+    {
+        public OrderCreatedConsumer(IMongoDatabase db) : base(db) { }
+        public async Task Consume(ConsumeContext<ECommerce.Shared.OrderCreatedEvent> context) =>
+            await SaveLog(context.Message.OrderId, $"შეკვეთა დარეგისტრირდა სისტემაში. პროდუქტი: {context.Message.ProductId}, რაოდენობა: {context.Message.Quantity}");
+    }
+
+    // 2. მხოლოდ ინვენტარის დარეზერვებაზე პასუხისმგებელი კლასი
+    public class InventoryReservedConsumer : BaseNotificationConsumer, IConsumer<ECommerce.Shared.InventoryReservedEvent>
+    {
+        public InventoryReservedConsumer(IMongoDatabase db) : base(db) { }
+        public async Task Consume(ConsumeContext<ECommerce.Shared.InventoryReservedEvent> context) =>
+            await SaveLog(context.Message.OrderId, "საწყობში პროდუქტი წარმატებით დარეზერვდა.");
+    }
+
+    // 3. წარმატებულ გადახდაზე პასუხისმგებელი კლასი
+    public class PaymentSuccessConsumer : BaseNotificationConsumer, IConsumer<ECommerce.Shared.PaymentSuccessEvent>
+    {
+        public PaymentSuccessConsumer(IMongoDatabase db) : base(db) { }
+        public async Task Consume(ConsumeContext<ECommerce.Shared.PaymentSuccessEvent> context) =>
+            await SaveLog(context.Message.OrderId, "გადახდა წარმატებით შესრულდა. შეკვეთა დასრულებულია!");
+    }
+
+    // 4. ჩავარდნილ გადახდაზე პასუხისმგებელი კლასი
+    public class PaymentFailedConsumer : BaseNotificationConsumer, IConsumer<ECommerce.Shared.PaymentFailedEvent>
+    {
+        public PaymentFailedConsumer(IMongoDatabase db) : base(db) { }
+        public async Task Consume(ConsumeContext<ECommerce.Shared.PaymentFailedEvent> context) =>
+            await SaveLog(context.Message.OrderId, $"გადახდა ჩავარდა! მიზეზი: {context.Message.Reason}");
     }
 }
