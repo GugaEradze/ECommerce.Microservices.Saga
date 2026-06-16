@@ -10,6 +10,14 @@
         <p class="text-muted">Saga Orchestration & CQRS Read-Model Visualizer</p>
     </div>
 
+    @if (!string.IsNullOrEmpty(errorMessage))
+    {
+        <div class="alert alert-danger shadow-sm mb-4 border-start border-danger border-4 animate-fade-in" role="alert">
+            <h5 class="alert-heading fw-bold mb-1">⚠️ სისტემური ხარვეზი</h5>
+            <p class="mb-0">@errorMessage</p>
+        </div>
+    }
+
     <div class="row g-4">
         <div class="col-md-5">
             <div class="card shadow-sm border-0 p-4 bg-light">
@@ -54,7 +62,7 @@
         <div class="col-md-7">
             <div class="card shadow-sm border-0 p-4" style="min-height: 380px;">
                 <h4 class="mb-4 text-secondary fw-semibold d-flex justify-content-between align-items-center">
-                    ივენთების მუშაობის პროცესი (CQRS Read Model)
+                    ივენთების მუშაობის პროცესი
                     @if (pollingActive)
                     {
                         <span class="badge bg-success animate-pulse" style="font-size: 11px;">Live Polling</span>
@@ -69,7 +77,7 @@
                 }
 
                 <div class="timeline">
-                    @if (logs.Count == 0 && !isProcessing)
+                    @if (logs.Count == 0 && !isProcessing && string.IsNullOrEmpty(errorMessage))
                     {
                         <div class="text-center text-muted my-5">
                             <i class="bi bi-info-circle display-6 d-block mb-2"></i>
@@ -113,26 +121,19 @@
     private bool isProcessing = false;
     private bool pollingActive = false;
     private string currentOrderId = "";
+    private string errorMessage = ""; 
     private List<NotificationLogDto> logs = new();
     private CancellationTokenSource? cts;
 
     protected override async Task OnParametersSetAsync()
     {
-        if (!string.IsNullOrEmpty(QueryProductId))
-        {
-            productId = QueryProductId;
-        }
-
-        if (QueryPrice.HasValue)
-        {
-            price = QueryPrice.Value;
-        }
+        if (!string.IsNullOrEmpty(QueryProductId)) productId = QueryProductId;
+        if (QueryPrice.HasValue) price = QueryPrice.Value;
 
         if (!string.IsNullOrEmpty(QueryProductId))
         {
             var cleanUri = NavManager.ToAbsoluteUri(NavManager.Uri).GetLeftPart(UriPartial.Path);
             NavManager.NavigateTo(cleanUri, replace: true);
-
             await PlaceOrder();
         }
     }
@@ -140,7 +141,8 @@
     private async Task PlaceOrder()
     {
         isProcessing = true;
-        pollingActive = true;
+        pollingActive = false;
+        errorMessage = "";
         logs.Clear();
         cts?.Cancel();
         cts = new CancellationTokenSource();
@@ -148,6 +150,7 @@
         try
         {
             var payload = new { ProductId = productId, Quantity = quantity, Price = price };
+
             var response = await Http.PostAsJsonAsync("/api/orders", payload);
 
             if (response.IsSuccessStatusCode)
@@ -156,13 +159,24 @@
                 if (result != null)
                 {
                     currentOrderId = result.OrderId;
+                    pollingActive = true;
                     _ = StartPolling(currentOrderId, cts.Token);
                 }
             }
+            else
+            {
+                errorMessage = "შეკვეთის გაგზავნა ვერ მოხერხდა. სერვერმა დააბრუნა შეცდომა.";
+            }
+        }
+        catch (HttpRequestException ex) 
+        {
+            errorMessage = "API Gateway-სთან კავშირი ვერ ხერხდება (სერვერი მიუწვდომელია).";
+            Console.WriteLine($"Network error: {ex.Message}");
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"შეცდომა შეკვეთისას: {ex.Message}");
+            errorMessage = "დაფიქსირდა გაუთვალისწინებელი სისტემური შეცდომა.";
+            Console.WriteLine($"General error: {ex.Message}");
         }
         finally
         {
@@ -178,28 +192,35 @@
             try
             {
                 var response = await Http.GetAsync($"/api/notifications/{orderId}", token);
-                var rawJson = await response.Content.ReadAsStringAsync(token);
 
-                Console.WriteLine($"[POLLING ATTEMPT {attempts}]: Raw JSON from Server -> {rawJson}");
-
-                if (response.IsSuccessStatusCode && !string.IsNullOrEmpty(rawJson) && rawJson != "[]")
+                if (response.IsSuccessStatusCode)
                 {
-                    var result = System.Text.Json.JsonSerializer.Deserialize<List<NotificationLogDto>>(rawJson, new System.Text.Json.JsonSerializerOptions
+                    var rawJson = await response.Content.ReadAsStringAsync(token);
+                    if (!string.IsNullOrEmpty(rawJson) && rawJson != "[]")
                     {
-                        PropertyNameCaseInsensitive = true
-                    });
-
-                    if (result != null && result.Count > 0)
-                    {
-                        logs = result;
-                        await InvokeAsync(StateHasChanged);
-
-                        if (logs.Any(l => l.Message.Contains("დასრულებულია") || l.Message.Contains("ჩავარდა")))
+                        var result = System.Text.Json.JsonSerializer.Deserialize<List<NotificationLogDto>>(rawJson, new System.Text.Json.JsonSerializerOptions
                         {
-                            break;
+                            PropertyNameCaseInsensitive = true
+                        });
+
+                        if (result != null && result.Count > 0)
+                        {
+                            logs = result;
+                            await InvokeAsync(StateHasChanged);
+
+                            if (logs.Any(l => l.Message.Contains("დასრულებულია") || l.Message.Contains("ჩავარდა")))
+                            {
+                                break;
+                            }
                         }
                     }
                 }
+            }
+            catch (HttpRequestException)
+            {
+                errorMessage = "მონაცემების სინქრონიზაცია შეწყდა (კავშირი სერვერთან დაიკარგა).";
+                await InvokeAsync(StateHasChanged);
+                break;
             }
             catch (Exception ex)
             {
